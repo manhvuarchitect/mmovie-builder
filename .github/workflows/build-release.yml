@@ -1,0 +1,315 @@
+name: Build m.Movie mobile releases
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-builder-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APKs (Mobile & TV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute release and app versions
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="$(cat RELEASE_TAG.txt)"
+          python3 - "$TAG" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag, run_number = sys.argv[1:]
+          if not re.fullmatch(r"v\d{4}\.\d{2}\.\d{2}\.[0-9a-f]{7}", tag):
+              raise SystemExit("RELEASE_TAG.txt has an invalid tag.")
+          text = pathlib.Path("pubspec.yaml").read_text(encoding="utf-8")
+          match = re.search(r"(?m)^version:\s*(\S+)\s*$", text)
+          if not match:
+              raise SystemExit("pubspec.yaml has no version.")
+          print(f"tag={tag}")
+          year, month, day, _ = tag[1:].split(".")
+          print(f"pubspec_version={int(year)}.{int(month)}.{int(day)}+{run_number}")
+          print(f"source_version={match.group(1)}")
+          PY
+
+      - name: Sync pubspec.yaml version
+        env:
+          PUBSPEC_VERSION: ${{ steps.meta.outputs.pubspec_version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("pubspec.yaml")
+          text, count = re.subn(
+              r"(?m)^version:\s*.*$",
+              f"version: {os.environ['PUBSPEC_VERSION']}",
+              path.read_text(encoding="utf-8"),
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not sync pubspec.yaml version.")
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Decode and verify Android release keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing required Android signing values: ${missing[*]}" >&2
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/release-signing"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "Decoded keystore is empty." >&2
+            exit 1
+          fi
+          echo "path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Generate native projects and configure platforms
+        env:
+          # Placeholder values satisfy configure_platforms.py's presence check.
+          # The generated Gradle config reads actual values only during the build steps.
+          ANDROID_KEYSTORE_PATH: /tmp/configure-only-placeholder
+          ANDROID_KEYSTORE_PASSWORD: configure-only-placeholder
+          ANDROID_KEY_ALIAS: configure-only-placeholder
+          ANDROID_KEY_PASSWORD: configure-only-placeholder
+        run: |
+          python3 -m venv /tmp/ci_py
+          /tmp/ci_py/bin/pip install --quiet pillow
+          flutter create --org com.manhvuarchitect --project-name mmovie --platforms=android,ios /tmp/flutter_tpl
+          cp -r /tmp/flutter_tpl/android ./android
+          cp -r /tmp/flutter_tpl/ios ./ios
+          /tmp/ci_py/bin/python scripts/configure_platforms.py
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android Mobile APK (arm64)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --flavor mobile --target-platform android-arm64 --dart-define=APP_FLAVOR=mobile
+
+      - name: Build Android TV APK (arm + arm64)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: flutter build apk --release --flavor tv --target-platform android-arm,android-arm64 --dart-define=APP_FLAVOR=tv
+
+      - name: Collect APKs
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-mobile-release.apk "dist/mMovie_${TAG}.apk"
+          cp build/app/outputs/flutter-apk/app-tv-release.apk "dist/mMovie_TV_${TAG}.apk"
+
+      - name: Print APK signing certificate SHA-256
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          for apk in dist/*.apk; do
+            echo "=== $apk ==="
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "$apk" | grep -i "SHA-256"
+            else
+              keytool -printcert -jarfile "$apk" | grep -i "SHA256:"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: dist/*.apk
+          retention-days: 1
+
+  build-ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute release and app versions
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="$(cat RELEASE_TAG.txt)"
+          python3 - "$TAG" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          tag, run_number = sys.argv[1:]
+          if not re.fullmatch(r"v\d{4}\.\d{2}\.\d{2}\.[0-9a-f]{7}", tag):
+              raise SystemExit("RELEASE_TAG.txt has an invalid tag.")
+          text = pathlib.Path("pubspec.yaml").read_text(encoding="utf-8")
+          match = re.search(r"(?m)^version:\s*(\S+)\s*$", text)
+          if not match:
+              raise SystemExit("pubspec.yaml has no version.")
+          print(f"tag={tag}")
+          year, month, day, _ = tag[1:].split(".")
+          print(f"pubspec_version={int(year)}.{int(month)}.{int(day)}+{run_number}")
+          print(f"source_version={match.group(1)}")
+          PY
+
+      - name: Sync pubspec.yaml version
+        env:
+          PUBSPEC_VERSION: ${{ steps.meta.outputs.pubspec_version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("pubspec.yaml")
+          text, count = re.subn(
+              r"(?m)^version:\s*.*$",
+              f"version: {os.environ['PUBSPEC_VERSION']}",
+              path.read_text(encoding="utf-8"),
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Could not sync pubspec.yaml version.")
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate native projects and configure platforms
+        run: |
+          python3 -m venv /tmp/ci_py
+          /tmp/ci_py/bin/pip install --quiet pillow
+          flutter create --org com.manhvuarchitect --project-name mmovie --platforms=android,ios /tmp/flutter_tpl
+          cp -r /tmp/flutter_tpl/ios ./ios
+          /tmp/ci_py/bin/python scripts/configure_platforms.py
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS App (unsigned)
+        env:
+          CODE_SIGNING_ALLOWED: 'NO'
+          CODE_SIGNING_REQUIRED: 'NO'
+          CODE_SIGN_IDENTITY: ''
+        run: flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p Payload dist
+          cp -r build/ios/iphoneos/Runner.app Payload/Runner.app
+          zip -r -y "dist/mMovie_${TAG}.ipa" Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-android, build-ios]
+    if: >-
+      always() &&
+      (needs.build-android.result == 'success' ||
+       needs.build-ios.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Android APKs
+        if: needs.build-android.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apks
+          path: release-assets
+
+      - name: Download iOS IPA
+        if: needs.build-ios.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-ipa
+          path: release-assets
+
+      - name: Create release and retain only the newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TAG="$(cat RELEASE_TAG.txt)"
+          ASSETS=(release-assets/*.apk release-assets/*.ipa)
+          if [ -z "$TAG" ] || [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "Release tag is empty or no successful build assets were downloaded." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GH_REPO" --yes --cleanup-tag
+          fi
+          printf 'Automated m.Movie builder release for %s.\n' "$TAG" > release_notes.txt
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$GH_REPO" \
+            --target "$GITHUB_SHA" \
+            --title "m.Movie $TAG" \
+            --notes-file release_notes.txt
+
+          gh release list --repo "$GH_REPO" --limit 1000 --json tagName,publishedAt \
+            --jq 'sort_by(.publishedAt) | reverse | .[1:] | .[].tagName' |
+            while IFS= read -r old_tag; do
+              [ -n "$old_tag" ] || continue
+              gh release delete "$old_tag" --repo "$GH_REPO" --yes --cleanup-tag
+            done
+
+          gh api --paginate --jq '.[].ref' "repos/$GH_REPO/git/refs/tags" |
+            while IFS= read -r old_ref; do
+              old_tag="${old_ref#refs/tags/}"
+              [ "$old_tag" = "$TAG" ] && continue
+              [ -n "$old_tag" ] || continue
+              gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$old_tag"
+            done

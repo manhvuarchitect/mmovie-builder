@@ -1,0 +1,28 @@
+name: phim_nguonc
+description: Ứng dụng xem phim NguonC cho Mobile (Android/iOS) và Android TV.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  cached_network_image: ^4.1.1
+  shared_preferences: ^2.3.3
+  webview_flutter: ^4.14.1
+  webview_flutter_android: ^4.12.0
+  webview_flutter_wkwebview: ^3.25.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/mMovie_logo_trim.png
+    - assets/mMovie_Icon_nobackground.png
